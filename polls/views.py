@@ -3,6 +3,8 @@ from django.db import transaction
 from rest_framework import generics, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from notifications.utils import send_notification, send_bulk_notification
+from accounts.models import User
 
 from .models import Poll, Vote
 from .serializers import (
@@ -25,7 +27,10 @@ class ActivePollsView(generics.ListAPIView):
     permission_classes = [IsOperator]
 
     def get_queryset(self):
-        return Poll.objects.filter(status=Poll.Status.ACTIVE)
+        return Poll.objects.filter(
+            status      = Poll.Status.ACTIVE,
+            association = self.request.user.association,
+        )
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
@@ -41,7 +46,10 @@ class PollDetailView(generics.RetrieveAPIView):
     """
     serializer_class   = PollSerializer
     permission_classes = [IsOperatorOrExec]
-    queryset           = Poll.objects.all()
+    def get_queryset(self):
+        return Poll.objects.filter(
+            association = self.request.user.association
+        )
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
@@ -60,7 +68,10 @@ class CastVoteView(APIView):
 
     def post(self, request, pk):
         try:
-            poll = Poll.objects.get(pk=pk)
+            poll = Poll.objects.get(
+                pk          = pk,
+                association = request.user.association,
+            )
         except Poll.DoesNotExist:
             return Response(
                 {'detail': 'Poll not found.'},
@@ -136,7 +147,10 @@ class CreatePollView(generics.CreateAPIView):
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        poll = serializer.save(created_by=request.user)
+        poll = serializer.save(
+            created_by  = request.user,
+            association = request.user.association,
+        )
         return Response(
             {
                 'detail':   'Poll created successfully.',
@@ -159,7 +173,9 @@ class AllPollsView(generics.ListAPIView):
     permission_classes = [IsIscooaExec]
 
     def get_queryset(self):
-        qs = Poll.objects.all()
+        qs = Poll.objects.filter(
+            association = self.request.user.association
+        )
         poll_status = self.request.query_params.get('status')
         if poll_status:
             qs = qs.filter(status=poll_status)
@@ -179,7 +195,10 @@ class PollAdminDetailView(generics.RetrieveAPIView):
     """
     serializer_class   = PollSerializer
     permission_classes = [IsIscooaExec]
-    queryset           = Poll.objects.all()
+    def get_queryset(self):
+        return Poll.objects.filter(
+            association = self.request.user.association
+        )
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
@@ -197,7 +216,10 @@ class ClosePollView(APIView):
 
     def post(self, request, pk):
         try:
-            poll = Poll.objects.get(pk=pk)
+            poll = Poll.objects.get(
+                pk          = pk,
+                association = request.user.association,
+            )
         except Poll.DoesNotExist:
             return Response(
                 {'detail': 'Poll not found.'},
@@ -213,6 +235,26 @@ class ClosePollView(APIView):
         poll.status    = Poll.Status.CLOSED
         poll.closes_at = timezone.now()
         poll.save()
+
+
+        # Notify operators who voted that poll is closed with final results
+        voted_operators = User.objects.filter(
+            votes__poll = poll,
+            is_active   = True,
+        ).distinct()
+        send_bulk_notification(
+            users      = voted_operators,
+            category   = 'polls',
+            title      = f'Poll Closed — {poll.poll_ref}',
+            message    = (
+                f'The poll "{poll.question}" has been closed. '
+                f'Final result: Yes {poll.yes_percentage}% '
+                f'({poll.yes_count} votes) vs No {poll.no_percentage}% '
+                f'({poll.no_count} votes). '
+                f'Total votes: {poll.total_votes}.'
+            ),
+            related_id = str(poll.id),
+        )
 
         return Response({
             'detail':           'Poll closed successfully.',
@@ -237,7 +279,10 @@ class PublishPollView(APIView):
 
     def post(self, request, pk):
         try:
-            poll = Poll.objects.get(pk=pk)
+            poll = Poll.objects.get(
+                pk          = pk,
+                association = request.user.association,
+            )
         except Poll.DoesNotExist:
             return Response(
                 {'detail': 'Poll not found.'},
@@ -253,6 +298,24 @@ class PublishPollView(APIView):
         poll.status   = Poll.Status.ACTIVE
         poll.opens_at = timezone.now()
         poll.save()
+
+        # Notify all operators about new active poll
+        operators = User.objects.filter(
+            role        = 'op',
+            association = request.user.association,
+            is_active   = True,
+        )
+        send_bulk_notification(
+            users      = operators,
+            category   = 'polls',
+            title      = f'New Poll — {poll.poll_ref}',
+            message    = (
+                f'A new poll is now open for voting: '
+                f'"{poll.question}" '
+                f'Closing: {poll.closes_at.strftime("%d %b %Y") if poll.closes_at else "TBD"}.'
+            ),
+            related_id = str(poll.id),
+        )
 
         return Response({
             'detail':   'Poll published and now active.',

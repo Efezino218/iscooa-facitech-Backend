@@ -1,8 +1,12 @@
+from urllib import request
+
 from django.utils import timezone
 from django.db import transaction
 from rest_framework import generics, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from notifications.utils import send_notification, send_bulk_notification
+from accounts.models import User
 
 from .models import Dispute, DisputeUpdate
 from .serializers import (
@@ -51,6 +55,24 @@ class RaiseDisputeView(generics.CreateAPIView):
         )
         serializer.is_valid(raise_exception=True)
         dispute = serializer.save(operator=request.user)
+
+        # Notify all exco members about new dispute
+        exco_users = User.objects.filter(
+            role        = 'is',
+            association = request.user.association,
+            is_active   = True,
+        )
+        send_bulk_notification(
+            users      = exco_users,
+            category   = 'disputes',
+            title      = f'New Dispute Raised — {dispute.dispute_ref}',
+            message    = (
+                f'Operator {request.user.full_name or request.user.email} '
+                f'has raised a {dispute.get_category_display()} dispute: '
+                f'"{dispute.subject}". Priority: {dispute.get_priority_display()}.'
+            ),
+            related_id = str(dispute.id),
+        )
         return Response(
             {
                 'detail':       'Dispute raised successfully. ISCOOA will review within 48 hours.',
@@ -92,7 +114,9 @@ class AllDisputesView(generics.ListAPIView):
     permission_classes = [IsIscooaExec]
 
     def get_queryset(self):
-        qs = Dispute.objects.all()
+        qs = Dispute.objects.filter(
+            operator__association = self.request.user.association
+        )
         dispute_status = self.request.query_params.get('status')
         if dispute_status:
             qs = qs.filter(status=dispute_status)
@@ -113,7 +137,11 @@ class DisputeDetailAdminView(generics.RetrieveAPIView):
     """
     serializer_class   = DisputeSerializer
     permission_classes = [IsIscooaExec]
-    queryset           = Dispute.objects.all()
+
+    def get_queryset(self):
+        return Dispute.objects.filter(
+            operator__association = self.request.user.association
+        )
 
 
 @extend_schema(tags=['Disputes'])
@@ -127,7 +155,10 @@ class RespondToDisputeView(APIView):
 
     def post(self, request, pk):
         try:
-            dispute = Dispute.objects.get(pk=pk)
+            dispute = Dispute.objects.get(
+                pk = pk,
+                operator__association = request.user.association,
+            )
         except Dispute.DoesNotExist:
             return Response(
                 {'detail': 'Dispute not found.'},
@@ -157,6 +188,19 @@ class RespondToDisputeView(APIView):
 
             dispute.save()
 
+            # Notify operator about the dispute update
+            send_notification(
+                user       = dispute.operator,
+                category   = 'disputes',
+                title      = f'Dispute Update — {dispute.dispute_ref}',
+                message    = (
+                    f'Your dispute "{dispute.subject}" has been updated. '
+                    f'New status: {dispute.get_status_display()}. '
+                    f'Response: {response}'
+                ),
+                related_id = str(dispute.id),
+            )
+
             DisputeUpdate.objects.create(
                 dispute    = dispute,
                 updated_by = request.user,
@@ -185,10 +229,13 @@ class DisputeStatsView(APIView):
     def get(self, request):
         from django.db.models import Count
 
-        total     = Dispute.objects.count()
-        by_status = Dispute.objects.values('status').annotate(count=Count('id'))
-        by_category = Dispute.objects.values('category').annotate(count=Count('id'))
-        by_priority = Dispute.objects.values('priority').annotate(count=Count('id'))
+        qs = Dispute.objects.filter(
+            operator__association = request.user.association
+        )
+        total       = qs.count()
+        by_status   = qs.values('status').annotate(count=Count('id'))
+        by_category = qs.values('category').annotate(count=Count('id'))
+        by_priority = qs.values('priority').annotate(count=Count('id'))
 
         return Response({
             'total_disputes':   total,

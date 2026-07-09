@@ -6,7 +6,7 @@ from django.db import models
 # ─── ROLE CONSTANTS ───────────────────────────────────────────────────────────
 class Role(models.TextChoices):
     OPERATOR        = 'op',  'Operator'
-    ISCOOA_EXEC     = 'is',  'ISCOOA Executive'
+    ISCOOA_EXEC     = 'is',  'Association Executive'
     BOARD_OF_TRUSTEE = 'bot', 'Board of Trustees'
     ADVISOR         = 'adv', 'Advisor'
     SUPER_ADMIN     = 'sa',  'Super Admin'
@@ -72,7 +72,7 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     # Panel access list — e.g. ['bills','recon','adverts']
     # President gets 'all'. Others get explicit list.
-    access          = models.JSONField(default=list, blank=True)
+    access          = models.JSONField(default=list, blank=True, null=False)
 
     # Association this user belongs to
     association     = models.ForeignKey(

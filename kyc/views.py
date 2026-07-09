@@ -1,3 +1,4 @@
+from urllib import request
 import uuid
 from django.utils import timezone
 from django.db import transaction
@@ -5,6 +6,8 @@ from rest_framework import generics, status, permissions
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from audit.models import log_action
+from notifications.utils import send_notification, send_bulk_notification
+from accounts.models import User
 
 from .models import (
     KYCApplication, KYCReviewNote, KYCPersonal, KYCBusiness,
@@ -36,8 +39,8 @@ class KYCStartView(APIView):
     """
     POST /api/v1/kyc/start/
     Operator starts a new KYC application.
-    Creates the root KYCApplication record.
-    Only one application per operator allowed.
+    Status starts as DRAFT — not submitted yet.
+    Only moves to SUBMITTED after Step 11 declaration.
     """
     permission_classes = [IsOperator]
 
@@ -48,15 +51,39 @@ class KYCStartView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
         application = KYCApplication.objects.create(
-            operator=request.user,
-            kyc_id=generate_kyc_id(),
-            status=KYCStatus.SUBMITTED,
-        )
-        return Response(
-            {'kyc_id': application.kyc_id, 'id': str(application.id)},
-            status=status.HTTP_201_CREATED
+            operator    = request.user,
+            kyc_id      = generate_kyc_id(),
+            status      = KYCStatus.DRAFT,           # ← changed from SUBMITTED
+            association = request.user.association,
         )
 
+
+        # Notify all association executives that a new KYC has been started
+        exco_users = User.objects.filter(
+            role        = 'is',
+            association = request.user.association,
+            is_active   = True,
+        )
+        send_bulk_notification(
+            users      = exco_users,
+            category   = 'kyc',
+            title      = 'New KYC Application Started',
+            message    = (
+                f'{request.user.full_name or request.user.email} '
+                f'has started a KYC application ({application.kyc_id}).'
+            ),
+            related_id = str(application.id),
+        )
+
+        return Response(
+            {
+                'kyc_id':  application.kyc_id,
+                'id':      str(application.id),
+                'status':  application.status,
+                'message': 'KYC application started. Please complete all 11 steps then submit.',
+            },
+            status=status.HTTP_201_CREATED
+        )
 
 @extend_schema(tags=['KYC'])
 class KYCMyApplicationView(APIView):
@@ -249,26 +276,80 @@ class KYCStepDocumentsView(APIView):
 
 @extend_schema(tags=['KYC'])
 class KYCStepDeclarationView(APIView):
-    """POST /api/v1/kyc/step/declaration/ — Step 11 (final submission)"""
+    """
+    POST /api/v1/kyc/step/declaration/
+    Step 11 — Final submission.
+    This is the ONLY place status moves to SUBMITTED.
+    """
     permission_classes = [IsOperator]
 
     def post(self, request):
-        application = request.user.kyc_application
+        try:
+            application = request.user.kyc_application
+        except KYCApplication.DoesNotExist:
+            return Response(
+                {'detail': 'No KYC application found.'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        # Block resubmission if already submitted or approved
+        if application.status in [KYCStatus.SUBMITTED, KYCStatus.APPROVED]:
+            return Response(
+                {'detail': f'Your application is already {application.status}. You cannot resubmit.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Confirm operator has accepted both consents before anything else
+        ndpr        = request.data.get('ndpr_consent', False)
+        declaration = request.data.get('declaration', False)
+
+        if not ndpr or not declaration:
+            return Response(
+                {
+                    'detail': (
+                        'You must accept the NDPR consent and declaration '
+                        'before submitting your application.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Save declaration step
         instance, _ = KYCDeclaration.objects.get_or_create(application=application)
-        serializer = KYCDeclarationSerializer(instance, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            # Mark application as submitted
-            application.status = KYCStatus.SUBMITTED
-            application.save()
-            return Response({
-                'detail': 'KYC application submitted successfully.',
-                'kyc_id': application.kyc_id,
-                'status': application.status,
-            })
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer  = KYCDeclarationSerializer(instance, data=request.data, partial=True)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        serializer.save()
+
+        # NOW move status to submitted
+        application.status = KYCStatus.SUBMITTED
+        application.save()
 
 
+        # Notify all association executives about new submission
+        exco_users = User.objects.filter(
+            role        = 'is',
+            association = request.user.association,
+            is_active   = True,
+        )
+        send_bulk_notification(
+            users      = exco_users,
+            category   = 'kyc',
+            title      = f'KYC Application Submitted — {application.kyc_id}',
+            message    = (
+                f'{request.user.full_name or request.user.email} '
+                f'has submitted their KYC application ({application.kyc_id}) '
+                f'and is awaiting review.'
+            ),
+            related_id = str(application.id),
+        )
+
+        return Response({
+            'detail':  'KYC application submitted successfully. ISCOOA will review within 48 hours.',
+            'kyc_id':  application.kyc_id,
+            'status':  application.status,
+        })
 # ─── ISCOOA EXECUTIVE VIEWS ───────────────────────────────────────────────────
 
 @extend_schema(tags=['KYC'])
@@ -276,16 +357,24 @@ class KYCQueueView(generics.ListAPIView):
     """
     GET /api/v1/kyc/queue/
     ISCOOA Executive sees all KYC applications.
+    DRAFT applications are excluded — they are not submitted yet.
     Filter by status using ?status=submitted|docs_requested|approved|rejected
     """
     serializer_class   = KYCApplicationListSerializer
     permission_classes = [IsIscooaExec]
 
     def get_queryset(self):
-        qs = KYCApplication.objects.all()
+        # Never show drafts, and only show this exec's own association
+        qs = KYCApplication.objects.exclude(
+            status=KYCStatus.DRAFT
+        ).filter(
+            operator__association = self.request.user.association
+        )
+
         status_filter = self.request.query_params.get('status')
         if status_filter:
             qs = qs.filter(status=status_filter)
+
         search = self.request.query_params.get('search')
         if search:
             qs = qs.filter(
@@ -302,11 +391,16 @@ class KYCQueueView(generics.ListAPIView):
 class KYCDetailView(generics.RetrieveAPIView):
     """
     GET /api/v1/kyc/<id>/
-    ISCOOA Executive views full KYC record.
+    Association Executive views full KYC record —
+    scoped to their own association.
     """
     serializer_class   = KYCApplicationSerializer
     permission_classes = [IsIscooaExec]
-    queryset           = KYCApplication.objects.all()
+
+    def get_queryset(self):
+        return KYCApplication.objects.filter(
+            operator__association = self.request.user.association
+        )
 
 
 @extend_schema(tags=['KYC'])
@@ -320,7 +414,10 @@ class KYCApproveView(APIView):
 
     def post(self, request, pk):
         try:
-            application = KYCApplication.objects.get(pk=pk)
+            application = KYCApplication.objects.get(
+                pk = pk,
+                operator__association = request.user.association,
+            )
         except KYCApplication.DoesNotExist:
             return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -348,6 +445,18 @@ class KYCApproveView(APIView):
             application.approved_date = timezone.now()
             application.save()
 
+            # Notify operator their KYC was approved
+            send_notification(
+                user       = application.operator,
+                category   = 'kyc',
+                title      = 'KYC Application Approved',
+                message    = (
+                    f'Congratulations! Your KYC application ({application.kyc_id}) '
+                    f'has been approved. Your member number is {member_number}.'
+                ),
+                related_id = str(application.id),
+            )
+
             # Also update the operator's user record
             application.operator.member_number = member_number
             application.operator.save()
@@ -360,6 +469,71 @@ class KYCApproveView(APIView):
             )
 
             
+            log_action(
+                user        = request.user,
+                action      = 'approve',
+                table_name  = 'kyc_applications',
+                record_id   = str(application.id),
+                record_ref  = application.kyc_id,
+                description = f'KYC approved for {application.operator.email}. Member number: {member_number}',
+                request     = request,
+            )
+
+
+
+        with transaction.atomic():
+            application.status        = KYCStatus.APPROVED
+            application.member_number = member_number
+            application.approved_by   = request.user
+            application.approved_date = timezone.now()
+            application.save()
+
+            # Also update the operator's user record
+            application.operator.member_number = member_number
+            application.operator.save()
+
+            note = request.data.get('note', 'Application approved.')
+            KYCReviewNote.objects.create(
+                application=application,
+                reviewed_by=request.user,
+                note=note,
+            )
+
+            # ── Start free trial from approval date ──────────────────
+            from subscriptions.models import Subscription
+            from shops.models import Shop
+
+            shop_count = Shop.objects.filter(
+                operator  = application.operator,
+                is_active = True
+            ).count() or 1
+
+            # Get subscription rate from association config
+            default_rate = 100000
+            try:
+                default_rate = application.operator.association.config.subscription_rate
+            except Exception:
+                pass
+
+            # Set the trial start date to TODAY (approval date)
+            # Billing Month 2 starts one month from today
+            import datetime
+            trial_start  = timezone.now().date()
+            billing_date = trial_start + datetime.timedelta(days=30)
+
+            Subscription.objects.update_or_create(
+                operator = application.operator,
+                defaults = {
+                    'status':        Subscription.Status.KYC,
+                    'current_month': 1,
+                    'shop_count':    shop_count,
+                    'rate_per_shop': default_rate,
+                    'period_start':  trial_start,
+                    'renewal_date':  billing_date,
+                }
+            )
+
+            from audit.models import log_action
             log_action(
                 user        = request.user,
                 action      = 'approve',
@@ -386,7 +560,10 @@ class KYCRequestDocsView(APIView):
 
     def post(self, request, pk):
         try:
-            application = KYCApplication.objects.get(pk=pk)
+            application = KYCApplication.objects.get(
+                pk = pk,
+                operator__association = request.user.association,
+            )
         except KYCApplication.DoesNotExist:
             return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -400,6 +577,18 @@ class KYCRequestDocsView(APIView):
         application.status    = KYCStatus.DOCS_REQUESTED
         application.docs_note = note
         application.save()
+
+        # Notify operator that additional documents are required
+        send_notification(
+            user       = application.operator,
+            category   = 'kyc',
+            title      = 'Additional Documents Required',
+            message    = (
+                f'Your KYC application ({application.kyc_id}) requires '
+                f'additional documents. Note from reviewer: {note}'
+            ),
+            related_id = str(application.id),
+        )
 
         KYCReviewNote.objects.create(
             application=application,
@@ -420,7 +609,10 @@ class KYCRejectView(APIView):
 
     def post(self, request, pk):
         try:
-            application = KYCApplication.objects.get(pk=pk)
+            application = KYCApplication.objects.get(
+                pk = pk,
+                operator__association = request.user.association,
+            )
         except KYCApplication.DoesNotExist:
             return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -433,6 +625,18 @@ class KYCRejectView(APIView):
 
         application.status = KYCStatus.REJECTED
         application.save()
+
+        # Notify operator their KYC was rejected
+        send_notification(
+            user       = application.operator,
+            category   = 'kyc',
+            title      = 'KYC Application Rejected',
+            message    = (
+                f'Your KYC application ({application.kyc_id}) has been rejected. '
+                f'Reason: {note}'
+            ),
+            related_id = str(application.id),
+        )
 
         KYCReviewNote.objects.create(
             application=application,

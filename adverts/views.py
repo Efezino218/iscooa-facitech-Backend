@@ -2,6 +2,8 @@ from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from notifications.utils import send_notification, send_bulk_notification
+from accounts.models import User
 
 from .models import Advert
 from .serializers import (
@@ -48,6 +50,26 @@ class SubmitAdvertView(generics.CreateAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         advert = serializer.save(operator=request.user)
+
+        # Notify Secretary General about new advert submission
+        sec_users = User.objects.filter(
+            role        = 'is',
+            ipos        = 'secretary_general',
+            association = request.user.association,
+            is_active   = True,
+        )
+        send_bulk_notification(
+            users      = sec_users,
+            category   = 'adverts',
+            title      = 'New Advert Submission',
+            message    = (
+                f'Operator {request.user.full_name or request.user.email} '
+                f'has submitted a new {advert.get_category_display()} advert: '
+                f'"{advert.headline}". Fee: ₦{advert.fee_naira:,.2f}. '
+                f'Awaiting your approval.'
+            ),
+            related_id = str(advert.id),
+        )
         return Response(
             {
                 'detail':       'Advert submitted successfully. Awaiting Secretary General approval.',
@@ -90,7 +112,8 @@ class MyAdvertDetailView(generics.RetrieveDestroyAPIView):
 class MarketplaceView(generics.ListAPIView):
     """
     GET /api/v1/adverts/marketplace/
-    All approved live adverts visible to all operators.
+    Approved live adverts visible to operators in the
+    SAME association only.
     Filter by ?category=promo|new_stock|vacancy|services
     """
     serializer_class   = AdvertListSerializer
@@ -98,14 +121,10 @@ class MarketplaceView(generics.ListAPIView):
 
     def get_queryset(self):
         qs = Advert.objects.filter(
-            status  = Advert.Status.APPROVED,
-            is_live = True,
+            status                 = Advert.Status.APPROVED,
+            is_live                = True,
+            operator__association  = self.request.user.association,
         )
-        category = self.request.query_params.get('category')
-        if category:
-            qs = qs.filter(category=category)
-        return qs
-
 
 # ─── SECRETARY GENERAL ADVERT VIEWS ──────────────────────────────────────────
 
@@ -120,7 +139,9 @@ class AdvertQueueView(generics.ListAPIView):
     permission_classes = [IsSecretaryGeneral]
 
     def get_queryset(self):
-        qs = Advert.objects.all()
+        qs = Advert.objects.filter(
+            operator__association = self.request.user.association
+        )
         advert_status = self.request.query_params.get('status')
         if advert_status:
             qs = qs.filter(status=advert_status)
@@ -131,11 +152,16 @@ class AdvertQueueView(generics.ListAPIView):
 class AdvertDetailAdminView(generics.RetrieveAPIView):
     """
     GET /api/v1/adverts/queue/<id>/
-    Secretary General views full advert detail.
+    Secretary General views full advert detail —
+    scoped to their own association.
     """
     serializer_class   = AdvertSerializer
     permission_classes = [IsSecretaryGeneral]
-    queryset           = Advert.objects.all()
+
+    def get_queryset(self):
+        return Advert.objects.filter(
+            operator__association = self.request.user.association
+        )
 
 
 @extend_schema(tags=['Adverts'])
@@ -149,7 +175,10 @@ class ApproveAdvertView(APIView):
 
     def post(self, request, pk):
         try:
-            advert = Advert.objects.get(pk=pk)
+            advert = Advert.objects.get(
+                pk = pk,
+                operator__association = request.user.association,
+            )
         except Advert.DoesNotExist:
             return Response(
                 {'detail': 'Advert not found.'},
@@ -170,6 +199,20 @@ class ApproveAdvertView(APIView):
         advert.reviewed_by  = request.user
         advert.reviewed_at  = now
         advert.save()
+
+        # Notify operator their advert was approved
+        send_notification(
+            user       = advert.operator,
+            category   = 'adverts',
+            title      = 'Advert Approved — Now Live',
+            message    = (
+                f'Your advert "{advert.headline}" has been approved '
+                f'and is now live on the marketplace. '
+                f'It will expire on '
+                f'{advert.expires_at.strftime("%d %b %Y") if advert.expires_at else "TBD"}.'
+            ),
+            related_id = str(advert.id),
+        )
 
         return Response({
             'detail':           'Advert approved and now live.',
@@ -192,7 +235,10 @@ class RejectAdvertView(APIView):
 
     def post(self, request, pk):
         try:
-            advert = Advert.objects.get(pk=pk)
+            advert = Advert.objects.get(
+                pk = pk,
+                operator__association = request.user.association,
+            )
         except Advert.DoesNotExist:
             return Response(
                 {'detail': 'Advert not found.'},
@@ -235,7 +281,10 @@ class AdvertRevenueSummaryView(APIView):
     def get(self, request):
         from django.db.models import Sum
 
-        approved = Advert.objects.filter(status=Advert.Status.APPROVED)
+        approved = Advert.objects.filter(
+            status                 = Advert.Status.APPROVED,
+            operator__association  = request.user.association,
+        )
 
         totals = approved.aggregate(
             total_fees      = Sum('fee'),
